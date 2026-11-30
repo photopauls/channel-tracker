@@ -630,3 +630,6 @@ channels:
   - url: https://www.youtube.com/@SamPiliero
     tags:
       - v2c
+  - url: https://www.youtube.com/@massa_art/videos
+    tags:
+      - random
