@@ -310,7 +310,7 @@ channels:
   - url: https://www.youtube.com/@bycrawford
     since: '2025-09-14'
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@MyNameIsDeya
     niche: random
     since: '2025-09-14'
@@ -380,7 +380,7 @@ channels:
   - url: https://www.youtube.com/@JeremyHaynesTraining/videos
     since: '2025-09-14'
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@justinhickox/videos
     niche: random
     since: '2025-09-14'
@@ -444,7 +444,7 @@ channels:
   - url: https://www.youtube.com/@DrTessaDamm/videos
     since: '2025-09-14'
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@theMITmonk
     niche: random
     since: '2025-09-14'
@@ -615,61 +615,61 @@ channels:
       - mindset
   - url: https://www.youtube.com/@arsh-sanwarwala/videos
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@SaminYasar_/videos
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@goglencoco/videos
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@InstantlyAI/videos
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@garyvee
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@SamPiliero
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@massa_art/videos
     tags:
       - random
   - url: https://www.youtube.com/@joyeeyang
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@Eliteoptions2
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@go9x
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@boomerrbryan
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@ImSergioCardenas/videos
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@myplctraining1238/videos
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@myplctraining1238/videos
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@iamAWAKEND
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@devmeff/videos
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@LiamDinneen/videos
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@RussellRaathOfficial/videos
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@PatrickChoi-SAT-ACT-Tutoring/videos
     tags:
-      - v2c
+      - other
   - url: https://www.youtube.com/@yashgajjarofficial/videos
     tags:
       - business
