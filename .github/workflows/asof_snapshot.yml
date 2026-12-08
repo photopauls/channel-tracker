@@ -1,0 +1,44 @@
+name: Generate As-Of Snapshot
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Date to snapshot, YYYY-MM-DD (e.g. 2026-11-16) - see README's 'Filming an as of date' section"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  # Separate from both track-youtube-channels and discover-youtube-channels -
+  # this only ever writes docs/data_asof.json, which neither of those touches,
+  # so it's free to run alongside them. This group just stops two manually
+  # triggered runs of this workflow from overlapping each other.
+  group: asof-snapshot
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install -r scripts/requirements.txt
+
+      - name: Generate snapshot
+        run: python scripts/generate_asof_snapshot.py "${{ github.event.inputs.date }}"
+
+      - name: Commit snapshot
+        run: |
+          git config user.name "channel-tracker-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add docs/data_asof.json
+          git diff --cached --quiet && echo "Nothing changed - check the run log above for why." && exit 0
+          git commit -m "As-of snapshot: ${{ github.event.inputs.date }} [skip ci]"
+          git pull --rebase --autostash origin main
+          git push
