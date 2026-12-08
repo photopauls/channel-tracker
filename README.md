@@ -219,6 +219,16 @@ video from any channel you've favourited — handy for a quick feed of just the
 handful of channels you actually care about, cutting across whatever tags
 they're filed under.
 
+### Renaming a tag
+
+A tag isn't stored anywhere on its own — it's just whatever string sits on
+each channel's `tags` (or older `niche`) field in `channels.yaml` — so
+renaming one is a find-and-replace across every channel that has it. Click
+the small ✎ next to a tag's heading in the Channels view, type the new name,
+and every channel under that tag is updated in a single commit (needs the
+same GitHub token as Manage channels). It'll show up on the dashboard after
+the next tracker run, same as any other `channels.yaml` edit.
+
 ## Turning the Claude digest on/off
 
 The per-run pattern digest (step 6 above — one Claude call whenever new
@@ -236,6 +246,42 @@ listing new outliers all keep working exactly the same, it's just the
 Claude-generated pattern paragraph that stops. Delete the variable (or set
 it to anything other than `false`) to turn it back on — no code change,
 no redeploy, takes effect on the next run either way.
+
+## Filming an "as of" date
+
+If you want to record a walkthrough that looks like it was filmed a few
+weeks ago — hiding videos published since then and showing the view counts
+and outlier flags as they genuinely were on that day — there's a script for
+that: `scripts/generate_asof_snapshot.py`.
+
+```
+python scripts/generate_asof_snapshot.py 2026-11-20
+```
+
+This reads `data/tracker.db` (read-only — it never touches the real
+database or `docs/data.json`) and writes `docs/data_asof.json`: every video
+published by that date, using the view count from its latest *real, recorded*
+snapshot at or before that date, with outlier flags and ratios recomputed
+from other videos' historical snapshots the same way the live tracker does
+it. It isn't a guess or an estimate — it's actual history the tracker already
+captured, just re-assembled as of a specific day.
+
+Commit `docs/data_asof.json`, then open the dashboard with `?asof=1` added to
+the URL (e.g. `https://you.github.io/channel-tracker/?asof=1`) — you'll see
+a clear banner confirming you're looking at the past-dated snapshot. The
+**plain URL with no query string always shows live, current data**, no
+matter what's in `docs/data_asof.json` or how long ago you generated it —
+there's no mode to remember to switch off, and nobody else opening the
+normal link ever sees anything but today's real numbers.
+
+One limitation worth knowing before you pick a date: this can only show
+history for channels that were *already* being tracked by that date. If you
+added a channel more recently, its earliest available snapshot is whenever
+it joined the tool, not whatever date you're pretending it is — the script
+leaves those videos out entirely rather than showing today's count
+mislabeled as historical (it'll tell you how many it left out, and why, when
+it runs). Pick a filming date after the channels you want to feature were
+already being tracked, and you won't see any gaps.
 
 ## Tuning
 

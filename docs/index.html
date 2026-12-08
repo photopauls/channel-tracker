@@ -23,6 +23,8 @@
   header { padding: 28px 28px 0; max-width: 1400px; margin: 0 auto; }
   h1 { font-size: 22px; font-weight: 800; margin: 0 0 4px; letter-spacing: -0.02em; }
   .tagline { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+  .asof-banner { background: var(--outlier-soft); border: 1px solid var(--outlier); color: var(--outlier);
+    font-size: 13px; font-weight: 700; padding: 8px 14px; border-radius: 10px; margin-bottom: 12px; }
 
   .stats-row { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
   .stat { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
@@ -119,6 +121,9 @@
     flex-direction: column; gap: 22px; }
   .channel-group-title { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
     margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+  .tag-rename-btn { background: transparent; border: none; color: var(--muted); cursor: pointer; font-size: 12px;
+    padding: 2px 4px; border-radius: 6px; text-transform: none; letter-spacing: normal; }
+  .tag-rename-btn:hover { color: var(--accent); background: var(--panel); }
   .channel-group-count { background: var(--panel); border: 1px solid var(--border); border-radius: 999px;
     padding: 1px 8px; font-size: 11px; }
   .channel-group-rows { display: flex; flex-direction: column; gap: 6px; }
@@ -145,6 +150,7 @@
 <body>
 <header>
   <h1>Channel Tracker</h1>
+  <div class="asof-banner" id="asofBanner" hidden></div>
   <div class="tagline" id="tagline">Loading…</div>
   <div class="stats-row" id="statsRow"></div>
   <div class="pill-row view-tabs" id="viewTabs">
@@ -362,7 +368,8 @@ function renderChannelsView() {
     const names = byTag.get(tag).sort((a, b) => a.localeCompare(b));
     return `
       <div class="channel-group">
-        <h3 class="channel-group-title">${escapeHtml(tag)} <span class="channel-group-count">${names.length}</span></h3>
+        <h3 class="channel-group-title">${escapeHtml(tag)} <span class="channel-group-count">${names.length}</span>
+          <button class="tag-rename-btn" data-tag="${escapeHtml(tag)}" title="Rename this tag everywhere">✎</button></h3>
         <div class="channel-group-rows">
           ${names.map(name => {
             const info = idx.get(name);
@@ -382,6 +389,41 @@ function renderChannelsView() {
   container.querySelectorAll('.channel-fav-btn').forEach(btn => {
     btn.onclick = () => toggleFavoriteChannel(btn.dataset.channel);
   });
+  container.querySelectorAll('.tag-rename-btn').forEach(btn => {
+    btn.onclick = () => renameTag(btn.dataset.tag, btn);
+  });
+}
+
+// Renames a tag across every channel that has it, in a single commit to
+// channels.yaml. A tag isn't stored anywhere on its own - it's just whatever
+// string sits on each channel's "tags" (or legacy "niche") field - so
+// renaming one is a find-and-replace across all matching channels, same
+// migrate-to-"tags" behaviour saveTags() already does when it touches an entry.
+async function renameTag(oldTag, btn) {
+  if (!getToken()) { alert('Save a GitHub token in Manage channels above first.'); return; }
+  const newTag = (prompt(`Rename tag "${oldTag}" to:`, oldTag) || '').trim();
+  if (!newTag || newTag === oldTag) return;
+
+  btn.disabled = true;
+  try {
+    const { parsed, sha } = await ghGetFile();
+    let changed = 0;
+    parsed.channels.forEach(c => {
+      const tags = channelTagsOf(c);
+      if (!tags.includes(oldTag)) return;
+      const updated = [...new Set(tags.map(t => (t === oldTag ? newTag : t)))];
+      c.tags = updated;
+      delete c.niche;
+      changed++;
+    });
+    if (!changed) { alert(`No channels currently have the tag "${oldTag}".`); btn.disabled = false; return; }
+    await ghPutFile(parsed, sha, `Rename tag: ${oldTag} -> ${newTag} (${changed} channel${changed === 1 ? '' : 's'})`);
+    alert(`Renamed "${oldTag}" to "${newTag}" on ${changed} channel${changed === 1 ? '' : 's'}. It'll show up on the dashboard after the next tracker run.`);
+    renderChannelsView();
+  } catch (e) {
+    alert('Could not rename tag: ' + e.message);
+    btn.disabled = false;
+  }
 }
 
 function setView(view) {
@@ -394,16 +436,27 @@ document.querySelectorAll('.view-tabs .pill').forEach(b => {
   b.onclick = () => setView(b.dataset.view);
 });
 
+// ?asof=1 on the URL shows a generated past-date snapshot (docs/data_asof.json,
+// made by scripts/generate_asof_snapshot.py) instead of the live data.json - for
+// filming/demo purposes. The plain URL with no query string ALWAYS loads live
+// data regardless of this file's a snapshot existing - there's no persisted
+// "mode", nothing to forget to switch off, and nobody else who opens the normal
+// link ever sees anything but current data.
+const ASOF_MODE = new URLSearchParams(location.search).get('asof') === '1';
+
 async function load() {
   try {
     const [res] = await Promise.all([
-      fetch('data.json', { cache: 'no-store' }),
+      fetch(ASOF_MODE ? 'data_asof.json' : 'data.json', { cache: 'no-store' }),
       syncFavoritesFromRepo(),
       syncFavoriteChannelsFromRepo(),
     ]);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     DATA = await res.json();
   } catch (e) {
-    document.getElementById('tagline').textContent = "No data yet — the tracker hasn't run successfully yet.";
+    document.getElementById('tagline').textContent = ASOF_MODE
+      ? "No as-of snapshot found — run scripts/generate_asof_snapshot.py and commit docs/data_asof.json first."
+      : "No data yet — the tracker hasn't run successfully yet.";
     return;
   }
 
@@ -413,8 +466,14 @@ async function load() {
   }
 
   const outlierCount = DATA.videos.filter(v => v.is_outlier).length;
-  document.getElementById('tagline').textContent =
-    `Last updated ${new Date(DATA.generated_at).toLocaleString()}`;
+  if (ASOF_MODE) {
+    const banner = document.getElementById('asofBanner');
+    banner.hidden = false;
+    banner.textContent = `Showing data as of ${DATA.asof_date || '?'} — not live. Remove ?asof=1 from the URL to see current data.`;
+  }
+  document.getElementById('tagline').textContent = ASOF_MODE
+    ? `Snapshot generated ${new Date(DATA.generated_at).toLocaleString()}`
+    : `Last updated ${new Date(DATA.generated_at).toLocaleString()}`;
 
   document.getElementById('statsRow').innerHTML = `
     <div class="stat"><div class="num">${DATA.channel_count ?? DATA.channels.length}</div><div class="label">Channels tracked</div></div>
