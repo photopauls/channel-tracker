@@ -21,6 +21,7 @@ filled in real keys.
 import os
 import re
 import json
+import signal
 import sqlite3
 import statistics
 import time
@@ -78,7 +79,25 @@ MAX_PAGES_PER_CHANNEL = 200   # hard circuit breaker: 200 pages = 10,000 videos.
                               # blocking every other channel, or the whole job, indefinitely.
                               # Fine for outlier detection, which only cares about recent
                               # activity anyway.
+PER_CHANNEL_TIMEOUT_SECONDS = 90  # Absolute wall-clock ceiling on one channel's entire
+                                   # resolve+fetch step, enforced with a hard interrupt (see
+                                   # ChannelTimedOut below) rather than relying on requests'
+                                   # own timeout= - that only bounds an already-established
+                                   # connection's connect/read time, NOT how long DNS lookup
+                                   # for googleapis.com itself can take, which has no timeout
+                                   # of its own and can hang far longer on a flaky runner. This
+                                   # catches that (or literally anything else that stalls) and
+                                   # turns it into an ordinary skipped-channel warning instead
+                                   # of a silent, unkillable, multi-hour freeze.
 # -------------------------------------------------------------------------
+
+
+class ChannelTimedOut(Exception):
+    pass
+
+
+def _alarm_handler(signum, frame):
+    raise ChannelTimedOut(f"took longer than {PER_CHANNEL_TIMEOUT_SECONDS}s - something below our own HTTP timeout is stuck (most likely DNS)")
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 DB_PATH = os.path.join(ROOT, "data", "tracker.db")
@@ -651,8 +670,15 @@ def main():
     total_new = 0
     channel_start_time = time.time()
 
+    had_sigalrm = hasattr(signal, "SIGALRM")
+    if not had_sigalrm:
+        print("WARN: this platform has no SIGALRM - the per-channel hard timeout is disabled")
+
     for i, channel in enumerate(channels, start=1):
         label = f"[{i}/{len(channels)}] {channel['name']}"
+        if had_sigalrm:
+            old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
+            signal.alarm(PER_CHANNEL_TIMEOUT_SECONDS)
         try:
             uploads_id = ensure_uploads_playlist(conn, channel["id"], channel["name"], channel["tags"])
             if not uploads_id:
@@ -672,8 +698,13 @@ def main():
             print(f"{label}: {len(new_ids)} new, {len(channel_video_ids)} tracked total")
         except Exception as e:
             # One problem channel (deleted, no uploads playlist, a transient API error,
-            # etc.) should never take the whole run down - log it and move on.
+            # a ChannelTimedOut from the hard alarm above, etc.) should never take the
+            # whole run down - log it and move on.
             print(f"WARN: skipping channel {channel.get('name', channel.get('id'))} this run - {e}")
+        finally:
+            if had_sigalrm:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, old_handler)
         time.sleep(0.05)
 
     elapsed_min = (time.time() - channel_start_time) / 60
