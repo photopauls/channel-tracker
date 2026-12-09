@@ -79,7 +79,7 @@ MAX_PAGES_PER_CHANNEL = 200   # hard circuit breaker: 200 pages = 10,000 videos.
                               # blocking every other channel, or the whole job, indefinitely.
                               # Fine for outlier detection, which only cares about recent
                               # activity anyway.
-PER_CHANNEL_TIMEOUT_SECONDS = 90  # Absolute wall-clock ceiling on one channel's entire
+PER_CHANNEL_TIMEOUT_SECONDS = 20  # Absolute wall-clock ceiling on one channel's entire
                                    # resolve+fetch step, enforced with a hard interrupt (see
                                    # ChannelTimedOut below) rather than relying on requests'
                                    # own timeout= - that only bounds an already-established
@@ -88,7 +88,10 @@ PER_CHANNEL_TIMEOUT_SECONDS = 90  # Absolute wall-clock ceiling on one channel's
                                    # of its own and can hang far longer on a flaky runner. This
                                    # catches that (or literally anything else that stalls) and
                                    # turns it into an ordinary skipped-channel warning instead
-                                   # of a silent, unkillable, multi-hour freeze.
+                                   # of a silent, unkillable, multi-hour freeze. A normal channel
+                                   # - even one needing several pages - finishes in well under a
+                                   # second per call, so 20s already leaves a wide margin above
+                                   # anything that's actually just "a bit slow", not hung.
 # -------------------------------------------------------------------------
 
 
