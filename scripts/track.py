@@ -285,20 +285,29 @@ def ensure_uploads_playlist(conn, channel_id, name, tags):
     return uploads_id
 
 
-def fetch_new_video_ids(uploads_playlist_id, known_ids, cutoff_iso=None):
+def fetch_new_video_ids(uploads_playlist_id, known_ids, cutoff_iso=None, channel_label=""):
     """Pages through a channel's uploads (newest first) and returns only the
     video IDs we haven't already got in the database. Stops as soon as it hits
     a video we already know about - since uploads are newest-first, everything
     after that point is already known too, so there's no need to keep paging.
     This keeps ongoing runs cheap no matter how big a channel's back catalogue is.
-    If cutoff_iso is set (from a channel's 'since' date), it also stops there."""
+    If cutoff_iso is set (from a channel's 'since' date), it also stops there.
+
+    Prints a progress line every 20 pages (1,000 videos) it pages through. In
+    the normal case (a channel we've already backfilled) this never fires at
+    all - it only shows up when a channel is paging through a large chunk of
+    its history, which is exactly the situation that used to look identical
+    to a genuinely stuck run (no output at all) until it finished, sometimes
+    hours later. Now it prints as it goes instead of staying silent."""
     new_ids = []
     page_token = None
+    page_count = 0
     while True:
         data = yt_get(
             "playlistItems",
             {"part": "contentDetails", "playlistId": uploads_playlist_id, "maxResults": 50, "pageToken": page_token},
         )
+        page_count += 1
         stop = False
         for item in data.get("items", []):
             vid = item["contentDetails"]["videoId"]
@@ -310,6 +319,8 @@ def fetch_new_video_ids(uploads_playlist_id, known_ids, cutoff_iso=None):
                 stop = True
                 break
             new_ids.append(vid)
+        if page_count % 20 == 0:
+            print(f"    ...{channel_label}: still paging back catalogue - page {page_count} ({len(new_ids)} new videos found so far)")
         page_token = data.get("nextPageToken")
         if not page_token or stop:
             break
@@ -337,13 +348,16 @@ def get_trackable_video_ids(conn, channel_id):
 
 def fetch_stats(video_ids):
     results = {}
-    for i in range(0, len(video_ids), 50):
+    total_batches = (len(video_ids) + 49) // 50
+    for batch_num, i in enumerate(range(0, len(video_ids), 50), start=1):
         batch = video_ids[i : i + 50]
         if not batch:
             continue
         data = yt_get("videos", {"part": "snippet,statistics,contentDetails", "id": ",".join(batch)})
         for item in data.get("items", []):
             results[item["id"]] = item
+        if batch_num % 10 == 0 or batch_num == total_batches:
+            print(f"  ...refreshed stats batch {batch_num}/{total_batches}")
     return results
 
 
@@ -583,20 +597,25 @@ def main():
         conn.close()
         return
 
+    print(f"Resolved {len(channels)} channels. Fetching uploads for each one now...")
+
     now = datetime.datetime.now(datetime.timezone.utc)
     now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     video_channel_map = {}
     all_video_ids = []
     total_new = 0
+    channel_start_time = time.time()
 
-    for channel in channels:
+    for i, channel in enumerate(channels, start=1):
+        label = f"[{i}/{len(channels)}] {channel['name']}"
         try:
             uploads_id = ensure_uploads_playlist(conn, channel["id"], channel["name"], channel["tags"])
             if not uploads_id:
+                print(f"{label}: no uploads playlist - skipped")
                 continue
             known_ids = get_known_video_ids(conn, channel["id"])
-            new_ids = fetch_new_video_ids(uploads_id, known_ids, channel_cutoff(channel))
+            new_ids = fetch_new_video_ids(uploads_id, known_ids, channel_cutoff(channel), channel_label=label)
             total_new += len(new_ids)
             # Refresh every non-Short video this channel has ever had, not just what's
             # new this run. Already-classified Shorts are excluded here so we stop
@@ -606,14 +625,19 @@ def main():
             for v in channel_video_ids:
                 video_channel_map[v] = channel["id"]
             all_video_ids.extend(channel_video_ids)
+            print(f"{label}: {len(new_ids)} new, {len(channel_video_ids)} tracked total")
         except Exception as e:
             # One problem channel (deleted, no uploads playlist, a transient API error,
             # etc.) should never take the whole run down - log it and move on.
             print(f"WARN: skipping channel {channel.get('name', channel.get('id'))} this run - {e}")
         time.sleep(0.05)
 
+    elapsed_min = (time.time() - channel_start_time) / 60
     all_video_ids = list(dict.fromkeys(all_video_ids))
-    print(f"Refreshing {len(all_video_ids)} videos ({total_new} new) across {len(channels)} channels")
+    print(
+        f"Done fetching all channels in {elapsed_min:.1f} min. "
+        f"Refreshing {len(all_video_ids)} videos ({total_new} new) across {len(channels)} channels"
+    )
 
     stats = fetch_stats(all_video_ids)
     channel_names = {c["id"]: c["name"] for c in channels}
