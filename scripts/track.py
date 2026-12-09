@@ -21,9 +21,9 @@ filled in real keys.
 import os
 import re
 import json
-import signal
 import sqlite3
 import statistics
+import threading
 import time
 import datetime
 from urllib.parse import urlparse
@@ -79,19 +79,22 @@ MAX_PAGES_PER_CHANNEL = 200   # hard circuit breaker: 200 pages = 10,000 videos.
                               # blocking every other channel, or the whole job, indefinitely.
                               # Fine for outlier detection, which only cares about recent
                               # activity anyway.
-PER_CHANNEL_TIMEOUT_SECONDS = 20  # Absolute wall-clock ceiling on one channel's entire
-                                   # resolve+fetch step, enforced with a hard interrupt (see
-                                   # ChannelTimedOut below) rather than relying on requests'
-                                   # own timeout= - that only bounds an already-established
-                                   # connection's connect/read time, NOT how long DNS lookup
-                                   # for googleapis.com itself can take, which has no timeout
-                                   # of its own and can hang far longer on a flaky runner. This
-                                   # catches that (or literally anything else that stalls) and
-                                   # turns it into an ordinary skipped-channel warning instead
-                                   # of a silent, unkillable, multi-hour freeze. A normal channel
-                                   # - even one needing several pages - finishes in well under a
-                                   # second per call, so 20s already leaves a wide margin above
-                                   # anything that's actually just "a bit slow", not hung.
+PER_CHANNEL_TIMEOUT_SECONDS = 20  # Hard ceiling on how long we'll wait for a single
+                                   # channel's network step before giving up on it and moving
+                                   # on. This used to be enforced with a SIGALRM-based
+                                   # interrupt, which turned out not to be reliable here - a
+                                   # signal has to wait for Python to get control back before
+                                   # it can run, and some blocking C-level calls (DNS
+                                   # resolution being the classic case) don't hand control
+                                   # back until they're done, so the alarm just... didn't fire
+                                   # on the exact thing it was meant to catch. This version
+                                   # doesn't try to interrupt the stuck call at all - it runs
+                                   # it in a background thread and simply stops waiting after
+                                   # the timeout, abandoning that thread (it may finish on its
+                                   # own later, harmlessly, with nothing left reading its
+                                   # result). That's reliable regardless of what the call is
+                                   # stuck doing, because it never depends on the stuck code
+                                   # cooperating.
 # -------------------------------------------------------------------------
 
 
@@ -99,8 +102,45 @@ class ChannelTimedOut(Exception):
     pass
 
 
-def _alarm_handler(signum, frame):
-    raise ChannelTimedOut(f"took longer than {PER_CHANNEL_TIMEOUT_SECONDS}s - something below our own HTTP timeout is stuck (most likely DNS)")
+def run_with_hard_timeout(fn, *args, timeout=PER_CHANNEL_TIMEOUT_SECONDS, **kwargs):
+    """Runs fn(*args, **kwargs) on a fresh background thread and waits up to
+    `timeout` seconds for a result. If it doesn't come back in time, raises
+    ChannelTimedOut immediately and stops waiting - the thread is marked daemon,
+    so it's free to keep running (or never finish) in the background without
+    blocking anything else, including the script's own normal exit at the end of
+    the run; nothing here ever looks at its result either way.
+
+    A fresh thread per call (rather than one shared worker pool) matters: if we
+    reused a single worker and abandoned a stuck call on it, the next channel's
+    call would queue up behind that still-stuck thread and have no chance to run
+    at all, let alone finish within its own timeout - turning one stuck channel
+    into every channel after it failing instantly too.
+
+    Only ever call this around pure network/API code with no database access - an
+    abandoned call that later tried to write to the shared sqlite connection from
+    this background thread, after the main loop has moved on to a different
+    channel, would be a real correctness problem. Everything that touches `conn`
+    stays in the main thread, after this returns successfully."""
+    box = {}
+
+    def _runner():
+        try:
+            box["value"] = fn(*args, **kwargs)
+        except Exception as e:  # noqa: BLE001 - re-raised on the calling thread below
+            box["error"] = e
+
+    t = threading.Thread(target=_runner, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    if t.is_alive():
+        raise ChannelTimedOut(
+            f"took longer than {timeout}s without a response - something below our own "
+            f"HTTP timeout is stuck (most likely DNS, or Google throttling this API key)"
+        )
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 DB_PATH = os.path.join(ROOT, "data", "tracker.db")
@@ -323,7 +363,7 @@ def ensure_uploads_playlist(conn, channel_id, name, tags):
         conn.execute("UPDATE channels SET name=?, niche=? WHERE channel_id=?", (name, niche, channel_id))
         conn.commit()
         return row[0]
-    data = yt_get("channels", {"part": "contentDetails", "id": channel_id})
+    data = run_with_hard_timeout(yt_get, "channels", {"part": "contentDetails", "id": channel_id})
     items = data.get("items", [])
     if not items:
         print(f"WARN: channel {channel_id} not found")
@@ -673,22 +713,17 @@ def main():
     total_new = 0
     channel_start_time = time.time()
 
-    had_sigalrm = hasattr(signal, "SIGALRM")
-    if not had_sigalrm:
-        print("WARN: this platform has no SIGALRM - the per-channel hard timeout is disabled")
-
     for i, channel in enumerate(channels, start=1):
         label = f"[{i}/{len(channels)}] {channel['name']}"
-        if had_sigalrm:
-            old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
-            signal.alarm(PER_CHANNEL_TIMEOUT_SECONDS)
         try:
             uploads_id = ensure_uploads_playlist(conn, channel["id"], channel["name"], channel["tags"])
             if not uploads_id:
                 print(f"{label}: no uploads playlist - skipped")
                 continue
             known_ids = get_known_video_ids(conn, channel["id"])
-            new_ids = fetch_new_video_ids(uploads_id, known_ids, channel_cutoff(channel), channel_label=label)
+            new_ids = run_with_hard_timeout(
+                fetch_new_video_ids, uploads_id, known_ids, channel_cutoff(channel), channel_label=label
+            )
             total_new += len(new_ids)
             # Refresh every non-Short video this channel has ever had, not just what's
             # new this run. Already-classified Shorts are excluded here so we stop
@@ -701,13 +736,9 @@ def main():
             print(f"{label}: {len(new_ids)} new, {len(channel_video_ids)} tracked total")
         except Exception as e:
             # One problem channel (deleted, no uploads playlist, a transient API error,
-            # a ChannelTimedOut from the hard alarm above, etc.) should never take the
-            # whole run down - log it and move on.
+            # a ChannelTimedOut from run_with_hard_timeout above, etc.) should never take
+            # the whole run down - log it and move on.
             print(f"WARN: skipping channel {channel.get('name', channel.get('id'))} this run - {e}")
-        finally:
-            if had_sigalrm:
-                signal.alarm(0)
-                signal.signal(signal.SIGALRM, old_handler)
         time.sleep(0.05)
 
     elapsed_min = (time.time() - channel_start_time) / 60
