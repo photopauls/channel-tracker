@@ -28,6 +28,8 @@ import datetime
 from urllib.parse import urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import yaml
 
 YOUTUBE_API_KEY = os.environ.get("YOUTUBE_API_KEY", "PLACEHOLDER_YOUTUBE_API_KEY")
@@ -68,6 +70,14 @@ SHORTS_MAX_SECONDS = 180        # not stored, not shown, not counted in the outl
                                  # YouTube's own Shorts limit is 3 minutes; drop to 60 if you
                                  # want the older, stricter definition.
 CLAUDE_MODEL = "claude-sonnet-4-5"
+MAX_PAGES_PER_CHANNEL = 200   # hard circuit breaker: 200 pages = 10,000 videos. A channel
+                              # that can't finish paging through its backlog within that cap
+                              # just gets its most recent 10,000 videos captured (still saved -
+                              # nothing's lost) and the run moves on; anything further back in
+                              # that channel's history is left untracked rather than ever again
+                              # blocking every other channel, or the whole job, indefinitely.
+                              # Fine for outlier detection, which only cares about recent
+                              # activity anyway.
 # -------------------------------------------------------------------------
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
@@ -78,6 +88,19 @@ CHANNELS_YAML = os.path.join(ROOT, "channels.yaml")
 YT_API = "https://www.googleapis.com/youtube/v3"
 
 TRAILING_SEGMENTS = ("videos", "about", "featured", "playlists", "community", "streams", "shorts")
+
+# A plain requests.get() opens a brand-new TCP+TLS connection to googleapis.com for every
+# single call - with GitHub's shared runners, that per-call connection setup is itself where
+# a lot of the "random slow call" time was going (nothing wrong with the API, just repeated
+# handshake overhead). A shared Session reuses one warm connection across all calls instead,
+# and the Retry adapter automatically retries a handful of times (with a short backoff) on a
+# dropped connection or a transient 5xx/429 from Google, instead of that call just sitting
+# there - or the whole run dying on one blip.
+_session = requests.Session()
+_retry = Retry(total=3, backoff_factor=0.5, status_forcelist=[429, 500, 502, 503, 504], allowed_methods=["GET"])
+_adapter = HTTPAdapter(max_retries=_retry, pool_connections=10, pool_maxsize=10)
+_session.mount("https://", _adapter)
+_session.mount("http://", _adapter)
 
 
 def init_db(conn):
@@ -172,7 +195,7 @@ def channel_tags(entry):
 def yt_get(path, params):
     params = {**params, "key": YOUTUBE_API_KEY}
     start = time.time()
-    r = requests.get(f"{YT_API}/{path}", params=params, timeout=30)
+    r = _session.get(f"{YT_API}/{path}", params=params, timeout=30)
     elapsed = time.time() - start
     if elapsed > 5:
         # A normal call to this API takes well under a second. If one is taking
@@ -334,6 +357,16 @@ def fetch_new_video_ids(uploads_playlist_id, known_ids, cutoff_iso=None, channel
             print(f"    ...{channel_label}: page {page_count}, {elapsed:.1f}s elapsed ({len(new_ids)} new videos found so far)")
         page_token = data.get("nextPageToken")
         if not page_token or stop:
+            break
+        if page_count >= MAX_PAGES_PER_CHANNEL:
+            print(
+                f"    WARN: {channel_label} hit the {MAX_PAGES_PER_CHANNEL}-page safety cap "
+                f"({len(new_ids)} most recent videos captured) - stopping here for this run "
+                f"instead of blocking every other channel behind it. Anything older than this "
+                f"point in the channel's history won't get backfilled (the next run will see "
+                f"these as already-known and stop at the same point again) - fine for outlier "
+                f"tracking, which only ever needs recent activity, but worth knowing about."
+            )
             break
     return new_ids
 
