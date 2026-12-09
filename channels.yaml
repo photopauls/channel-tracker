@@ -445,9 +445,6 @@ channels:
     since: '2025-09-14'
     tags:
       - other
-  - url: https://www.youtube.com/@theMITmonk
-    niche: random
-    since: '2025-09-14'
   - url: https://www.youtube.com/@TimKoa/videos
     niche: random
     since: '2025-09-14'
@@ -527,7 +524,7 @@ channels:
   - url: https://www.youtube.com/@DrTessaDamm/videos
     niche: health
     since: '2025-09-14'
-  - url: https://www.youtube.com/@theMITmonk
+  - url: https://www.youtube.com/@SandeepSwadia
     niche: random
     since: '2025-09-14'
   - url: https://www.youtube.com/@TimKoa/videos
