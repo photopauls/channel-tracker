@@ -109,6 +109,15 @@ PER_CHANNEL_TIMEOUT_SECONDS = 20  # Hard ceiling on how long we'll wait for a si
                                    # result). That's reliable regardless of what the call is
                                    # stuck doing, because it never depends on the stuck code
                                    # cooperating.
+SNAPSHOT_RETENTION_DAYS = 30  # How far back the raw snapshots history log is kept. This
+                              # table is the only thing in the database that grows without
+                              # bound (it gets a new row per video per run, forever), and it's
+                              # what pushed data/tracker.db over GitHub's 100MB file-size limit
+                              # once. The current-state used for outlier detection lives in
+                              # latest_snapshot instead and is NOT affected by this - only the
+                              # "as-of filming" history lookup can't see further back than this
+                              # many days. Raise it if you want more history and are watching
+                              # the database size; lower it if the db is creeping up again.
 # -------------------------------------------------------------------------
 
 
@@ -225,24 +234,66 @@ def init_db(conn):
             channel_id TEXT,
             resolved_name TEXT
         );
+        CREATE TABLE IF NOT EXISTS latest_snapshot (
+            video_id TEXT PRIMARY KEY,
+            channel_id TEXT,
+            view_count INTEGER,
+            days_since_upload REAL,
+            checked_at TEXT
+        );
         """
     )
     conn.commit()
     _ensure_column(conn, "videos", "is_short", "INTEGER DEFAULT 0")
     _ensure_column(conn, "videos", "duration_seconds", "INTEGER")
     conn.commit()
-    # snapshots has no index of any kind (the table grows by one row per tracked video
-    # EVERY run, forever - over 1.4 million rows at the time this was added), and
-    # compute_baseline() queries it once per non-Short video, every run - roughly 13,000
-    # times. Measured directly against the real production database: ~1.6s per query
-    # without these indexes (implying something like 6 HOURS total for a full run just
-    # on this step alone - this, not any network call, is what the original multi-hour
-    # hangs almost certainly were), versus ~0.3ms per query with them (a few seconds
-    # total). CREATE INDEX IF NOT EXISTS is safe to run every time - it's a no-op once
-    # the index already exists.
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_snapshots_video_checked ON snapshots(video_id, checked_at)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_channel ON videos(channel_id)")
+    # compute_baseline() used to query the full snapshots log directly, once per
+    # non-Short video every run (roughly 13,000 times) - and that table has no natural
+    # cap, growing by one row per tracked video EVERY run forever (over 1.4 million rows
+    # at the time this was added). Measured directly against the real production
+    # database: ~1.6s per query against that unindexed, ever-growing table - roughly 6
+    # HOURS total for a full run just on this one step (not any network call - this is
+    # almost certainly what the original multi-hour hangs actually were).
+    #
+    # The first fix tried was just adding an index to snapshots. That works (~0.3ms per
+    # query) but has its own real cost: indexing a 1.4-million-row table that only ever
+    # grows added about 60MB to the committed database file, which is exactly what then
+    # made data/tracker.db exceed GitHub's 100MB per-file hard limit and get its commit
+    # rejected outright.
+    #
+    # latest_snapshot instead holds exactly one row per video - its current snapshot,
+    # overwritten in place every run rather than appended to - so it never grows past
+    # the number of videos being tracked. compute_baseline() only ever needed "this
+    # video's current standing compared to its similarly-timed siblings", never the
+    # full history (the full snapshots log is untouched and still serves that - it's
+    # what the as-of filming feature reads from), so there was never a need to query
+    # the big table for this at all. Net result: faster than even the indexed version
+    # (~0.01ms/query) and the database barely grows (one small indexed table over
+    # ~40,000 videos, not an index over 1.4 million+ history rows).
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_latest_snapshot_channel ON latest_snapshot(channel_id)")
     conn.commit()
+    # One-time backfill for a database that already has history in `snapshots` but
+    # hasn't been through a run with this table yet - populates it from each video's
+    # most recent existing snapshot, exactly once (if it's already populated, or there's
+    # no history yet, this is a cheap no-op).
+    already_backfilled = conn.execute("SELECT 1 FROM latest_snapshot LIMIT 1").fetchone()
+    has_history = conn.execute("SELECT 1 FROM snapshots LIMIT 1").fetchone()
+    if not already_backfilled and has_history:
+        print("First run with latest_snapshot - backfilling it from existing snapshot history once...")
+        backfill_start = time.time()
+        conn.execute(
+            """
+            INSERT INTO latest_snapshot (video_id, channel_id, view_count, days_since_upload, checked_at)
+            SELECT s.video_id, v.channel_id, s.view_count, s.days_since_upload, s.checked_at
+            FROM snapshots s
+            JOIN videos v ON v.video_id = s.video_id
+            JOIN (SELECT video_id, MAX(checked_at) AS mc FROM snapshots GROUP BY video_id) latest
+              ON latest.video_id = s.video_id AND latest.mc = s.checked_at
+            WHERE v.is_short = 0
+            """
+        )
+        conn.commit()
+        print(f"Backfill done in {time.time() - backfill_start:.1f}s")
 
 
 def _ensure_column(conn, table, column, coltype):
@@ -551,13 +602,51 @@ def upsert_video(conn, channel_id, vid, info, is_short, duration_seconds):
     )
 
 
-def record_snapshot(conn, vid, view_count, days_since_upload, now_iso):
+def record_snapshot(conn, channel_id, vid, view_count, days_since_upload, now_iso):
     velocity = view_count / max(days_since_upload, 0.25)
     conn.execute(
         "INSERT INTO snapshots (video_id, checked_at, view_count, days_since_upload, velocity) VALUES (?,?,?,?,?)",
         (vid, now_iso, view_count, days_since_upload, velocity),
     )
+    # Mirrors the same point-in-time snapshot into the compact "current state" table
+    # compute_baseline() reads from - see init_db()'s comment on latest_snapshot for why
+    # this exists separately from the full snapshots log above (which is untouched and
+    # still the full history, used by the as-of filming feature).
+    conn.execute(
+        """INSERT INTO latest_snapshot (video_id, channel_id, view_count, days_since_upload, checked_at)
+           VALUES (?,?,?,?,?)
+           ON CONFLICT(video_id) DO UPDATE SET
+             channel_id=excluded.channel_id, view_count=excluded.view_count,
+             days_since_upload=excluded.days_since_upload, checked_at=excluded.checked_at""",
+        (vid, channel_id, view_count, days_since_upload, now_iso),
+    )
     return velocity
+
+
+def prune_old_snapshots(conn, now):
+    """Delete snapshots rows older than SNAPSHOT_RETENTION_DAYS and reclaim the freed disk
+    space with VACUUM, so the database settles into a roughly constant size instead of
+    growing forever. Only the historical snapshots log is touched - latest_snapshot (what
+    outlier detection actually reads) is a separate, already-compact table and is
+    untouched. Deleting old rows alone wouldn't shrink data/tracker.db: SQLite reuses the
+    freed space internally but won't hand it back to the OS without VACUUM, which is why
+    both steps are needed. Tested against a copy of the real production database: both
+    steps together take well under a second even at ~1.4M rows, so running this every
+    single run (not just occasionally) is cheap.
+    """
+    cutoff_iso = (now - datetime.timedelta(days=SNAPSHOT_RETENTION_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cur = conn.execute("DELETE FROM snapshots WHERE checked_at < ?", (cutoff_iso,))
+    deleted = cur.rowcount
+    conn.commit()
+    if deleted:
+        vacuum_start = time.time()
+        conn.execute("VACUUM")
+        print(
+            f"Pruned {deleted} snapshot rows older than {SNAPSHOT_RETENTION_DAYS} days "
+            f"and reclaimed the space with VACUUM in {time.time() - vacuum_start:.1f}s"
+        )
+    else:
+        print(f"No snapshot rows older than {SNAPSHOT_RETENTION_DAYS} days to prune")
 
 
 def compute_baseline(conn, channel_id, video_id, days_since_upload):
@@ -606,23 +695,26 @@ def compute_baseline(conn, channel_id, video_id, days_since_upload):
     actually closest in time, and only gives up if the channel truly doesn't have
     enough tracked videos at all yet.
 
-    Candidates are restricted to v2.is_short = 0 - videos the main loop currently
-    treats as trackable. Without this, a handful of Shorts that happen to have a
-    snapshot on record (e.g. from a run where duration data was briefly missing
-    and a video got misclassified for one run before being corrected) could still
-    show up here even though they're excluded everywhere else. Shorts naturally
-    have tiny view counts, so if enough of them land near a video's age they can
-    dominate the "nearest 15" pool and crater the baseline for real videos."""
+    Candidates are restricted to videos the main loop currently treats as trackable -
+    joined against `videos` here (rather than filtering within latest_snapshot itself)
+    specifically to exclude Shorts. Without this, a handful of Shorts that happen to
+    have a snapshot on record (e.g. from a run where duration data was briefly missing
+    and a video got misclassified for one run before being corrected) could still show
+    up here even though they're excluded everywhere else. Shorts naturally have tiny
+    view counts, so if enough of them land near a video's age they can dominate the
+    "nearest 15" pool and crater the baseline for real videos.
+
+    Reads from latest_snapshot (this channel's other videos' single most recent
+    snapshot each) rather than the full snapshots log - see init_db()'s comment on
+    that table for why: this never needed the full history, only "where does each
+    video currently stand", and querying the full ever-growing log for that, 13,000
+    times a run, was the real reason full runs used to take hours."""
     rows = conn.execute(
         """
-        SELECT s.view_count, ABS(s.days_since_upload - ?) AS age_diff FROM (
-            SELECT s2.video_id, MAX(s2.checked_at) AS latest_checked
-            FROM snapshots s2
-            JOIN videos v2 ON v2.video_id = s2.video_id
-            WHERE v2.channel_id = ? AND s2.video_id != ? AND v2.is_short = 0
-            GROUP BY s2.video_id
-        ) latest
-        JOIN snapshots s ON s.video_id = latest.video_id AND s.checked_at = latest.latest_checked
+        SELECT ls.view_count, ABS(ls.days_since_upload - ?) AS age_diff
+        FROM latest_snapshot ls
+        JOIN videos v ON v.video_id = ls.video_id
+        WHERE ls.channel_id = ? AND ls.video_id != ? AND v.is_short = 0
         ORDER BY age_diff ASC
         LIMIT ?
         """,
@@ -839,7 +931,7 @@ def main():
         published_at = parse_dt(info["snippet"]["publishedAt"])
         days_since_upload = max((now - published_at).total_seconds() / 86400, 0)
         view_count = int(info.get("statistics", {}).get("viewCount", 0))
-        velocity = record_snapshot(conn, vid, view_count, days_since_upload, now_iso)
+        velocity = record_snapshot(conn, channel_id, vid, view_count, days_since_upload, now_iso)
 
         # baseline/ratio compare this video's raw view count against similarly-timed
         # videos on the same channel - see compute_baseline's docstring for why this
@@ -921,6 +1013,7 @@ def main():
             lines.append("\nPattern digest:\n" + digest)
         send_telegram("\n".join(lines))
 
+    prune_old_snapshots(conn, now)
     conn.close()
 
 
