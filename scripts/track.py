@@ -231,6 +231,18 @@ def init_db(conn):
     _ensure_column(conn, "videos", "is_short", "INTEGER DEFAULT 0")
     _ensure_column(conn, "videos", "duration_seconds", "INTEGER")
     conn.commit()
+    # snapshots has no index of any kind (the table grows by one row per tracked video
+    # EVERY run, forever - over 1.4 million rows at the time this was added), and
+    # compute_baseline() queries it once per non-Short video, every run - roughly 13,000
+    # times. Measured directly against the real production database: ~1.6s per query
+    # without these indexes (implying something like 6 HOURS total for a full run just
+    # on this step alone - this, not any network call, is what the original multi-hour
+    # hangs almost certainly were), versus ~0.3ms per query with them (a few seconds
+    # total). CREATE INDEX IF NOT EXISTS is safe to run every time - it's a no-op once
+    # the index already exists.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_snapshots_video_checked ON snapshots(video_id, checked_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_channel ON videos(channel_id)")
+    conn.commit()
 
 
 def _ensure_column(conn, table, column, coltype):
@@ -800,11 +812,16 @@ def main():
     channel_names = {c["id"]: c["name"] for c in channels}
     channel_tags_map = {c["id"]: c["tags"] for c in channels}
 
+    print(f"Computing outlier baselines for {len(stats)} videos...")
+    outlier_calc_start = time.time()
     new_outliers = []
     dashboard_rows = []
 
     skipped_shorts = 0
-    for vid, info in stats.items():
+    for video_num, (vid, info) in enumerate(stats.items(), start=1):
+        if video_num % 500 == 0:
+            elapsed = time.time() - outlier_calc_start
+            print(f"  ...baseline progress: {video_num}/{len(stats)} videos, {elapsed:.1f}s elapsed")
         channel_id = video_channel_map.get(vid)
         if not channel_id:
             continue
@@ -877,6 +894,7 @@ def main():
         )
 
     conn.commit()
+    print(f"Done computing baselines in {time.time() - outlier_calc_start:.1f}s")
 
     dashboard_rows.sort(key=lambda r: r["published_at"], reverse=True)
     with open(DATA_JSON_PATH, "w") as f:
