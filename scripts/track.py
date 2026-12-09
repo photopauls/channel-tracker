@@ -23,10 +23,24 @@ import re
 import json
 import sqlite3
 import statistics
+import sys
 import threading
 import time
 import datetime
 from urllib.parse import urlparse
+
+# When stdout isn't a terminal - exactly the case for a GitHub Actions log - Python
+# switches from line-buffered to fully block-buffered output: print() calls get held in
+# an internal buffer and only actually reach the log in occasional large chunks, not as
+# they happen. Every progress line added to this script (per-channel status, slow-call
+# warnings, timeouts) was always subject to this - a run that's genuinely still working
+# could sit with nothing new visible in the log for a long time, looking indistinguishable
+# from one that's actually frozen. This forces every print() to flush immediately instead,
+# so what you see in the Actions log is always exactly what's happening right now.
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
 import requests
 from requests.adapters import HTTPAdapter
