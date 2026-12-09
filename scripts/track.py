@@ -652,15 +652,23 @@ def call_claude_digest(new_outliers):
         tags = ", ".join(v["tags"])
         prompt += f"- \"{v['title']}\" | channel: {v['channel_name']} | tags: {tags} | {v['ratio']:.1f}x baseline\n"
     try:
-        r = requests.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={
-                "x-api-key": ANTHROPIC_API_KEY,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            json={"model": CLAUDE_MODEL, "max_tokens": 600, "messages": [{"role": "user", "content": prompt}]},
-            timeout=60,
+        # The lambda keeps requests.post's own timeout=60 separate from
+        # run_with_hard_timeout's own timeout= (a touch higher, at 65s, so the
+        # request's own timeout - a normal, already-handled error - fires first in
+        # the ordinary case; this is only the backstop for a DNS-style hang that
+        # bypasses requests' own timeout entirely).
+        r = run_with_hard_timeout(
+            lambda: requests.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": ANTHROPIC_API_KEY,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                },
+                json={"model": CLAUDE_MODEL, "max_tokens": 600, "messages": [{"role": "user", "content": prompt}]},
+                timeout=60,
+            ),
+            timeout=65,
         )
         r.raise_for_status()
         return r.json()["content"][0]["text"]
@@ -674,10 +682,13 @@ def send_telegram(text):
         print("Skipping Telegram send: credentials not set yet. Message would have been:\n" + text)
         return
     try:
-        requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": text[:4000], "disable_web_page_preview": True},
-            timeout=30,
+        run_with_hard_timeout(
+            lambda: requests.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+                json={"chat_id": TELEGRAM_CHAT_ID, "text": text[:4000], "disable_web_page_preview": True},
+                timeout=30,
+            ),
+            timeout=35,
         )
     except Exception as e:
         print(f"WARN: Telegram send failed: {e}")
