@@ -152,17 +152,30 @@ YT_API = "https://www.googleapis.com/youtube/v3"
 TRAILING_SEGMENTS = ("videos", "about", "featured", "playlists", "community", "streams", "shorts")
 
 # A plain requests.get() opens a brand-new TCP+TLS connection to googleapis.com for every
-# single call - with GitHub's shared runners, that per-call connection setup is itself where
-# a lot of the "random slow call" time was going (nothing wrong with the API, just repeated
-# handshake overhead). A shared Session reuses one warm connection across all calls instead,
-# and the Retry adapter automatically retries a handful of times (with a short backoff) on a
-# dropped connection or a transient 5xx/429 from Google, instead of that call just sitting
-# there - or the whole run dying on one blip.
-_session = requests.Session()
-_retry = Retry(total=3, backoff_factor=0.5, status_forcelist=[429, 500, 502, 503, 504], allowed_methods=["GET"])
-_adapter = HTTPAdapter(max_retries=_retry, pool_connections=10, pool_maxsize=10)
-_session.mount("https://", _adapter)
-_session.mount("http://", _adapter)
+# single call. A Session reuses a warm connection across calls on the SAME thread instead,
+# and its Retry adapter automatically retries a handful of times (with a short backoff) on a
+# dropped connection or a transient 5xx/429 from Google. This used to be one Session shared
+# by every call, including the background threads that run_with_hard_timeout() spins up and
+# sometimes abandons - and that was a real bug: requests.Session is documented as NOT safe
+# for concurrent use from multiple threads, so an abandoned-but-still-running thread could
+# end up contending on the exact same connection pool as whatever channel's thread runs
+# next, with no guarantee that goes well. Each thread now gets its own Session (threading.
+# local below), so an abandoned thread's connection is fully isolated and can never affect
+# a later, healthy call - at the cost of losing connection reuse *across* channels, which is
+# a trivial price next to "the whole run can wedge itself solid."
+_thread_local = threading.local()
+
+
+def _get_session():
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        retry = Retry(total=3, backoff_factor=0.5, status_forcelist=[429, 500, 502, 503, 504], allowed_methods=["GET"])
+        adapter = HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=4)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _thread_local.session = session
+    return session
 
 
 def init_db(conn):
@@ -257,7 +270,7 @@ def channel_tags(entry):
 def yt_get(path, params):
     params = {**params, "key": YOUTUBE_API_KEY}
     start = time.time()
-    r = _session.get(f"{YT_API}/{path}", params=params, timeout=30)
+    r = _get_session().get(f"{YT_API}/{path}", params=params, timeout=30)
     elapsed = time.time() - start
     if elapsed > 5:
         # A normal call to this API takes well under a second. If one is taking
@@ -314,20 +327,20 @@ def resolve_channel_id(conn, ref):
 
     if ref["type"] == "id":
         channel_id = ref["value"]
-        data = yt_get("channels", {"part": "snippet", "id": channel_id})
+        data = run_with_hard_timeout(yt_get, "channels", {"part": "snippet", "id": channel_id})
         items = data.get("items", [])
         if items:
             name = items[0]["snippet"]["title"]
 
     elif ref["type"] == "handle":
-        data = yt_get("channels", {"part": "snippet", "forHandle": ref["value"]})
+        data = run_with_hard_timeout(yt_get, "channels", {"part": "snippet", "forHandle": ref["value"]})
         items = data.get("items", [])
         if items:
             channel_id = items[0]["id"]
             name = items[0]["snippet"]["title"]
 
     elif ref["type"] == "legacy":
-        data = yt_get("channels", {"part": "snippet", "forUsername": ref["value"]})
+        data = run_with_hard_timeout(yt_get, "channels", {"part": "snippet", "forUsername": ref["value"]})
         items = data.get("items", [])
         if items:
             channel_id = items[0]["id"]
@@ -336,7 +349,9 @@ def resolve_channel_id(conn, ref):
             # Old /c/ vanity URLs aren't always real "usernames" - fall back to a
             # search lookup. Costs more quota (100 units) so this only fires once
             # per channel, ever, thanks to the cache above.
-            data = yt_get("search", {"part": "snippet", "q": ref["value"], "type": "channel", "maxResults": 1})
+            data = run_with_hard_timeout(
+                yt_get, "search", {"part": "snippet", "q": ref["value"], "type": "channel", "maxResults": 1}
+            )
             items = data.get("items", [])
             if items:
                 channel_id = items[0]["snippet"]["channelId"]
@@ -459,9 +474,17 @@ def fetch_stats(video_ids):
         batch = video_ids[i : i + 50]
         if not batch:
             continue
-        data = yt_get("videos", {"part": "snippet,statistics,contentDetails", "id": ",".join(batch)})
-        for item in data.get("items", []):
-            results[item["id"]] = item
+        try:
+            data = run_with_hard_timeout(
+                yt_get, "videos", {"part": "snippet,statistics,contentDetails", "id": ",".join(batch)}
+            )
+            for item in data.get("items", []):
+                results[item["id"]] = item
+        except Exception as e:
+            # Same reasoning as the per-channel loop: one bad batch (a timeout, a
+            # transient API error) should cost us just those ~50 videos' stats for
+            # this run, never the whole run.
+            print(f"WARN: stats batch {batch_num}/{total_batches} failed - {e}")
         if batch_num % 10 == 0 or batch_num == total_batches:
             print(f"  ...refreshed stats batch {batch_num}/{total_batches}")
     return results
