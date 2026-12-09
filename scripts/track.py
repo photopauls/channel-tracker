@@ -171,7 +171,16 @@ def channel_tags(entry):
 
 def yt_get(path, params):
     params = {**params, "key": YOUTUBE_API_KEY}
+    start = time.time()
     r = requests.get(f"{YT_API}/{path}", params=params, timeout=30)
+    elapsed = time.time() - start
+    if elapsed > 5:
+        # A normal call to this API takes well under a second. If one is taking
+        # several seconds (but still under the 30s timeout, so it never raises
+        # an error), that's invisible anywhere else - it just looks like the
+        # whole run is frozen for however long this keeps happening. Surfacing
+        # it here is what makes "slow" distinguishable from "stuck".
+        print(f"    (slow API call: {path} took {elapsed:.1f}s)")
     r.raise_for_status()
     return r.json()
 
@@ -293,15 +302,16 @@ def fetch_new_video_ids(uploads_playlist_id, known_ids, cutoff_iso=None, channel
     This keeps ongoing runs cheap no matter how big a channel's back catalogue is.
     If cutoff_iso is set (from a channel's 'since' date), it also stops there.
 
-    Prints a progress line every 20 pages (1,000 videos) it pages through. In
-    the normal case (a channel we've already backfilled) this never fires at
-    all - it only shows up when a channel is paging through a large chunk of
-    its history, which is exactly the situation that used to look identical
-    to a genuinely stuck run (no output at all) until it finished, sometimes
-    hours later. Now it prints as it goes instead of staying silent."""
+    Prints a progress line for every page after the first. The common case
+    (a channel we've already backfilled) only ever needs page 1, so this adds
+    no noise there - it only shows up once a channel needs a second page,
+    which is exactly the situation that used to look identical to a
+    genuinely stuck run (no output at all, sometimes for hours) until it
+    either finished or got killed. Now it prints as it goes instead."""
     new_ids = []
     page_token = None
     page_count = 0
+    channel_start = time.time()
     while True:
         data = yt_get(
             "playlistItems",
@@ -319,8 +329,9 @@ def fetch_new_video_ids(uploads_playlist_id, known_ids, cutoff_iso=None, channel
                 stop = True
                 break
             new_ids.append(vid)
-        if page_count % 20 == 0:
-            print(f"    ...{channel_label}: still paging back catalogue - page {page_count} ({len(new_ids)} new videos found so far)")
+        if page_count > 1:
+            elapsed = time.time() - channel_start
+            print(f"    ...{channel_label}: page {page_count}, {elapsed:.1f}s elapsed ({len(new_ids)} new videos found so far)")
         page_token = data.get("nextPageToken")
         if not page_token or stop:
             break
