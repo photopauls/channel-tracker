@@ -668,3 +668,6 @@ channels:
     tags:
       - business
     since: '2026-10-01'
+  - url: https://www.youtube.com/@josephvideoediting/videos
+    tags:
+      - random
